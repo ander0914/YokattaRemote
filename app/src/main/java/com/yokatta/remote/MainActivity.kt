@@ -2,7 +2,9 @@ package com.yokatta.remote
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothProfile
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,13 +13,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
-import android.widget.Button
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,478 +23,311 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import com.yokatta.remote.hid.BluetoothHidManager
-import com.yokatta.remote.hid.HidConnectionState
-import com.yokatta.remote.hid.HidForegroundService
-import com.yokatta.remote.hid.HidKeyCodes
+import com.google.android.material.button.MaterialButton
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity(), BluetoothHidManager.Listener {
 
-    private var hidService: HidForegroundService? = null
-    private var isServiceBound = false
-    private val hidManager: BluetoothHidManager?
-        get() = hidService?.hidManager
-
-    // UI Elements
-    private lateinit var viewStatusDot: View
-    private lateinit var tvStatusText: TextView
-    private lateinit var btnDeviceAction: Button
-
-    // Tabs & Containers
-    private lateinit var btnTabTouchpad: Button
-    private lateinit var btnTabDpad: Button
-    private lateinit var layoutTouchpadContainer: LinearLayout
-    private lateinit var layoutDpadContainer: LinearLayout
-
-    // Touchpad elements
-    private lateinit var viewTouchpadSurface: View
-    private lateinit var btnSensLow: Button
-    private lateinit var btnSensMed: Button
-    private lateinit var btnSensHigh: Button
-
-    // OK Mode Capsule
-    private lateinit var btnOkModeCapsule: Button
-
-    // Touchpad tracking state
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var downTouchX = 0f
-    private var downTouchY = 0f
-    private var downTimeMs = 0L
-    private var isDragging = false
-    private var sensitivityMultiplier = 1.8f
-    private var okModeSpace = false
-
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val btGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            results[Manifest.permission.BLUETOOTH_CONNECT] == true
-        } else {
-            true
-        }
-        if (btGranted) {
-            startAndBindHidService()
-        } else {
-            Toast.makeText(this, "請允許藍牙權限以連線好咖機", Toast.LENGTH_LONG).show()
-        }
+    companion object {
+        private const val PREFS_NAME = "yokatta_remote_prefs"
+        private const val KEY_OK_MODE = "ok_mode"
+        private const val KEY_PANEL_MODE = "panel_mode"
+        private const val KEY_SENSITIVITY = "touchpad_sensitivity"
+        private const val OK_MODE_ENTER = 0
+        private const val OK_MODE_DPAD_CENTER = 1
+        private const val OK_MODE_SPACE = 2
+        private const val OK_MODE_MOUSE_CLICK = 3
+        private const val PANEL_TOUCHPAD = 0
+        private const val PANEL_DPAD = 1
     }
+
+    private var hidService: HidForegroundService? = null
+    private var isBound = false
+    private var okMode: Int = OK_MODE_ENTER
+    private var panelMode: Int = PANEL_TOUCHPAD
+    private var sensitivityLevel: Int = 1 // 0=低(1.0), 1=中(1.6), 2=高(2.4)
+
+    private lateinit var tvStatus: TextView
+    private lateinit var statusDot: View
+    private lateinit var btnConnect: MaterialButton
+    private lateinit var tvOkMode: TextView
+
+    private lateinit var btnTabTouchpad: MaterialButton
+    private lateinit var btnTabDpad: MaterialButton
+    private lateinit var containerTouchpad: View
+    private lateinit var containerDpad: View
+    private lateinit var btnSensitivity: MaterialButton
+
+    private val sensitivityValues = floatArrayOf(1.0f, 1.6f, 2.4f)
+    private val sensitivityLabels = arrayOf("靈敏度：低", "靈敏度：中", "靈敏度：高")
+
+    private val okModeLabels = arrayOf(
+        "Enter 確認鍵（首頁方向鍵選取後按）",
+        "遙控器 DPAD_CENTER 確認鍵",
+        "空白鍵 Space（播放器確認）",
+        "滑鼠左鍵點擊"
+    )
+
+    private val okModeShortLabels = arrayOf(
+        "Enter 確認",
+        "DPAD_CENTER",
+        "空白鍵 Space",
+        "滑鼠左鍵點擊"
+    )
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val binder = service as HidForegroundService.LocalBinder
             hidService = binder.getService()
-            isServiceBound = true
-            hidManager?.let { mgr ->
-                mgr.addListener(this@MainActivity)
-                loadUserSettings(mgr)
-                // 服務綁定後若已就緒且未連線，主動觸發自動重連
-                if (mgr.isServiceReady()) {
-                    mgr.triggerAutoReconnectIfNeeded()
-                }
-            }
+            isBound = true
+            hidService?.uiListener = this@MainActivity
+            syncUiWithService()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            isServiceBound = false
+            hidService?.uiListener = null
             hidService = null
+            isBound = false
+        }
+    }
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val btGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            results[Manifest.permission.BLUETOOTH_CONNECT] == true ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else true
+
+        if (btGranted) {
+            startAndBindHidService()
+        } else {
+            Toast.makeText(this, "需要藍牙權限才能連線好咖機", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
-        setupWindowInsets()
-        initViews()
-        setupControls()
-        checkPermissionsAndStartService()
+        val rootView = findViewById<View>(R.id.rootScroll)
+        ViewCompat.setOnApplyWindowInsetsListener(rootView) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+
+        tvStatus = findViewById(R.id.tvStatus)
+        statusDot = findViewById(R.id.statusDot)
+        btnConnect = findViewById(R.id.btnConnect)
+        tvOkMode = findViewById(R.id.tvOkMode)
+
+        btnTabTouchpad = findViewById(R.id.btnTabTouchpad)
+        btnTabDpad = findViewById(R.id.btnTabDpad)
+        containerTouchpad = findViewById(R.id.containerTouchpad)
+        containerDpad = findViewById(R.id.containerDpad)
+        btnSensitivity = findViewById(R.id.btnSensitivity)
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        okMode = prefs.getInt(KEY_OK_MODE, OK_MODE_ENTER).coerceIn(0, 3)
+        panelMode = prefs.getInt(KEY_PANEL_MODE, PANEL_TOUCHPAD).coerceIn(0, 1)
+        sensitivityLevel = prefs.getInt(KEY_SENSITIVITY, 1).coerceIn(0, 2)
+
+        updateOkModeLabel()
+        updatePanelModeUi()
+        btnSensitivity.text = sensitivityLabels[sensitivityLevel]
+
+        tvOkMode.setOnClickListener {
+            vibrate(it)
+            showOkModeDialog()
+        }
+
+        btnTabTouchpad.setOnClickListener {
+            vibrate(it)
+            setPanelMode(PANEL_TOUCHPAD)
+        }
+
+        btnTabDpad.setOnClickListener {
+            vibrate(it)
+            setPanelMode(PANEL_DPAD)
+        }
+
+        btnSensitivity.setOnClickListener {
+            vibrate(it)
+            sensitivityLevel = (sensitivityLevel + 1) % sensitivityValues.size
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_SENSITIVITY, sensitivityLevel)
+                .apply()
+            btnSensitivity.text = sensitivityLabels[sensitivityLevel]
+        }
+
+        setupRemoteButtons()
+        setupTouchpad()
+
+        btnConnect.setOnClickListener {
+            vibrate(it)
+            val manager = hidService?.hidManager
+            if (manager == null) {
+                Toast.makeText(this, "藍牙服務啟動中，請稍候", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (manager.isConnected()) {
+                showConnectedMenu()
+            } else {
+                showDevicePickerDialog()
+            }
+        }
+
+        checkPermissionsAndStart()
     }
 
     override fun onStart() {
         super.onStart()
-        // 開啟 App（或從背景切回前景）時，若目前未連線且有記憶裝置，觸發自動重連
         if (hasBluetoothPermission()) {
-            if (!isServiceBound) {
-                startAndBindHidService()
+            if (!isBound) {
+                bindService(
+                    Intent(this, HidForegroundService::class.java),
+                    serviceConnection,
+                    Context.BIND_AUTO_CREATE
+                )
             } else {
-                hidManager?.triggerAutoReconnectIfNeeded()
+                hidService?.hidManager?.tryAutoReconnect()
             }
         }
     }
 
-    override fun onDestroy() {
-        if (isServiceBound) {
-            hidManager?.removeListener(this)
+    override fun onStop() {
+        super.onStop()
+        if (isBound) {
+            hidService?.uiListener = null
             unbindService(serviceConnection)
-            isServiceBound = false
-        }
-        super.onDestroy()
-    }
-
-    private fun setupWindowInsets() {
-        val root = findViewById<View>(R.id.rootContainer)
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(
-                systemBars.left + dpToPx(12),
-                systemBars.top + dpToPx(8),
-                systemBars.right + dpToPx(12),
-                systemBars.bottom + dpToPx(10)
-            )
-            insets
+            isBound = false
         }
     }
 
-    private fun initViews() {
-        viewStatusDot = findViewById(R.id.viewStatusDot)
-        tvStatusText = findViewById(R.id.tvStatusText)
-        btnDeviceAction = findViewById(R.id.btnDeviceAction)
+    private fun setPanelMode(mode: Int) {
+        panelMode = mode
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_PANEL_MODE, panelMode)
+            .apply()
+        updatePanelModeUi()
+    }
 
-        btnTabTouchpad = findViewById(R.id.btnTabTouchpad)
-        btnTabDpad = findViewById(R.id.btnTabDpad)
-        layoutTouchpadContainer = findViewById(R.id.layoutTouchpadContainer)
-        layoutDpadContainer = findViewById(R.id.layoutDpadContainer)
+    private fun updatePanelModeUi() {
+        val activeColor = ContextCompat.getColorStateList(this, R.color.accent_voice)
+        val inactiveColor = ContextCompat.getColorStateList(this, R.color.surface_button)
+        if (panelMode == PANEL_TOUCHPAD) {
+            containerTouchpad.visibility = View.VISIBLE
+            containerDpad.visibility = View.GONE
+            btnTabTouchpad.backgroundTintList = activeColor
+            btnTabDpad.backgroundTintList = inactiveColor
+        } else {
+            containerTouchpad.visibility = View.GONE
+            containerDpad.visibility = View.VISIBLE
+            btnTabTouchpad.backgroundTintList = inactiveColor
+            btnTabDpad.backgroundTintList = activeColor
+        }
+    }
 
-        viewTouchpadSurface = findViewById(R.id.viewTouchpadSurface)
-        btnSensLow = findViewById(R.id.btnSensLow)
-        btnSensMed = findViewById(R.id.btnSensMed)
-        btnSensHigh = findViewById(R.id.btnSensHigh)
+    private fun updateOkModeLabel() {
+        tvOkMode.text = "OK 模式：${okModeShortLabels[okMode]} ▾"
+    }
 
-        btnOkModeCapsule = findViewById(R.id.btnOkModeCapsule)
+    private fun showOkModeDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("選擇 OK 鍵發送模式")
+            .setSingleChoiceItems(okModeLabels, okMode) { dialog, which ->
+                okMode = which
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_OK_MODE, okMode)
+                    .apply()
+                updateOkModeLabel()
+                Toast.makeText(this, "OK 鍵已切換為：${okModeShortLabels[okMode]}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun setupControls() {
-        // 右上角手動切換／中斷連線按鈕
-        btnDeviceAction.setOnClickListener {
-            haptic()
-            showDeviceControlDialog()
-        }
+    private fun setupTouchpad() {
+        val touchpadArea = findViewById<View>(R.id.touchpadArea)
+        var lastX = 0f
+        var lastY = 0f
+        var downX = 0f
+        var downY = 0f
+        var downTime = 0L
+        var moved = false
 
-        // 頂部：電源/休眠、喚醒螢幕、語音
-        findViewById<Button>(R.id.btnPower).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_POWER)
-        }
-        findViewById<Button>(R.id.btnWake).setOnClickListener {
-            haptic()
-            // 發送無害喚醒訊號（Shift/移動 1px 或 Menu）喚醒 Android 14 螢幕
-            hidManager?.sendMouseMove(1, 0)
-            hidManager?.sendMouseMove(-1, 0)
-        }
-        findViewById<Button>(R.id.btnVoice).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_VOICE_COMMAND)
-        }
-
-        // 亮度 +/-
-        findViewById<Button>(R.id.btnBrightDown).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_BRIGHTNESS_DOWN)
-        }
-        findViewById<Button>(R.id.btnBrightUp).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_BRIGHTNESS_UP)
-        }
-
-        // 音量 - / 靜音 / 音量 +
-        findViewById<Button>(R.id.btnVolDown).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_VOLUME_DOWN)
-        }
-        findViewById<Button>(R.id.btnMute).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_MUTE)
-        }
-        findViewById<Button>(R.id.btnVolUp).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_VOLUME_UP)
-        }
-
-        // 分頁切換：滑鼠觸控板 / 方向鍵盤
-        btnTabTouchpad.setOnClickListener {
-            haptic()
-            selectCenterTab(showTouchpad = true)
-        }
-        btnTabDpad.setOnClickListener {
-            haptic()
-            selectCenterTab(showTouchpad = false)
-        }
-
-        // 觸控板手勢：單指移動、輕點左鍵
-        viewTouchpadSurface.setOnTouchListener { _, event ->
+        touchpadArea.setOnTouchListener { v, event ->
+            // 防止外層 ScrollView 搶走上下滑動手勢
+            v.parent?.requestDisallowInterceptTouchEvent(true)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    lastTouchX = event.x
-                    lastTouchY = event.y
-                    downTouchX = event.x
-                    downTouchY = event.y
-                    downTimeMs = System.currentTimeMillis()
-                    isDragging = false
+                    lastX = event.x
+                    lastY = event.y
+                    downX = event.x
+                    downY = event.y
+                    downTime = System.currentTimeMillis()
+                    moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val rawDx = event.x - lastTouchX
-                    val rawDy = event.y - lastTouchY
-                    lastTouchX = event.x
-                    lastTouchY = event.y
-
-                    if (abs(event.x - downTouchX) > 12f || abs(event.y - downTouchY) > 12f) {
-                        isDragging = true
+                    val sensitivity = sensitivityValues[sensitivityLevel]
+                    val dx = ((event.x - lastX) * sensitivity).roundToInt()
+                    val dy = ((event.y - lastY) * sensitivity).roundToInt()
+                    if (abs(event.x - downX) > 12f || abs(event.y - downY) > 12f) {
+                        moved = true
                     }
-
-                    val dx = (rawDx * sensitivityMultiplier).toInt()
-                    val dy = (rawDy * sensitivityMultiplier).toInt()
                     if (dx != 0 || dy != 0) {
-                        hidManager?.sendMouseMove(dx, dy)
+                        lastX = event.x
+                        lastY = event.y
+                        hidService?.hidManager?.sendMouseMove(dx, dy)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    val duration = System.currentTimeMillis() - downTimeMs
-                    if (!isDragging && duration < 240L) {
-                        haptic()
-                        hidManager?.sendMouseClick(HidKeyCodes.MOUSE_BTN_LEFT)
+                    val elapsed = System.currentTimeMillis() - downTime
+                    if (!moved && elapsed < 260) {
+                        vibrate(v)
+                        if (ensureConnected()) {
+                            hidService?.hidManager?.tapMouseLeftClick()
+                        }
                     }
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
                     true
                 }
                 else -> false
             }
         }
 
-        // 獨立左鍵
-        findViewById<Button>(R.id.btnMouseLeftClick).setOnClickListener {
-            haptic()
-            hidManager?.sendMouseClick(HidKeyCodes.MOUSE_BTN_LEFT)
-        }
-
-        // 三段靈敏度
-        btnSensLow.setOnClickListener { haptic(); setSensitivity(0) }
-        btnSensMed.setOnClickListener { haptic(); setSensitivity(1) }
-        btnSensHigh.setOnClickListener { haptic(); setSensitivity(2) }
-
-        // 方向鍵盤
-        findViewById<Button>(R.id.btnDpadUp).setOnClickListener {
-            haptic()
-            hidManager?.sendKeyboardKey(HidKeyCodes.KEY_UP)
-        }
-        findViewById<Button>(R.id.btnDpadDown).setOnClickListener {
-            haptic()
-            hidManager?.sendKeyboardKey(HidKeyCodes.KEY_DOWN)
-        }
-        findViewById<Button>(R.id.btnDpadLeft).setOnClickListener {
-            haptic()
-            hidManager?.sendKeyboardKey(HidKeyCodes.KEY_LEFT)
-        }
-        findViewById<Button>(R.id.btnDpadRight).setOnClickListener {
-            haptic()
-            hidManager?.sendKeyboardKey(HidKeyCodes.KEY_RIGHT)
-        }
-        findViewById<Button>(R.id.btnDpadOk).setOnClickListener {
-            haptic()
-            val key = if (okModeSpace) HidKeyCodes.KEY_SPACE else HidKeyCodes.KEY_ENTER
-            hidManager?.sendKeyboardKey(key)
-        }
-
-        // OK 模式切換膠囊
-        btnOkModeCapsule.setOnClickListener {
-            haptic()
-            okModeSpace = !okModeSpace
-            hidManager?.prefs?.okModeSpace = okModeSpace
-            updateOkModeCapsuleUi()
-        }
-
-        // 系統導覽：返回 / 首頁 / 最近
-        findViewById<Button>(R.id.btnBack).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_AC_BACK)
-        }
-        findViewById<Button>(R.id.btnHome).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_AC_HOME)
-        }
-        findViewById<Button>(R.id.btnRecents).setOnClickListener {
-            haptic()
-            hidManager?.sendKeyboardKey(HidKeyCodes.KEY_TAB, HidKeyCodes.MOD_LEFT_ALT)
-        }
-
-        // 媒體控制：上一首 / 播放暫停 / 下一首
-        findViewById<Button>(R.id.btnPrev).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_SCAN_PREV)
-        }
-        findViewById<Button>(R.id.btnPlayPause).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_PLAY_PAUSE)
-        }
-        findViewById<Button>(R.id.btnNext).setOnClickListener {
-            haptic()
-            hidManager?.sendConsumerKey(HidKeyCodes.CONSUMER_SCAN_NEXT)
-        }
-
-        // 影片快轉：倒退 10 秒 / 快進 10 秒
-        findViewById<Button>(R.id.btnRewind10).setOnClickListener {
-            haptic()
-            hidManager?.sendKeyboardKey(HidKeyCodes.KEY_J)
-        }
-        findViewById<Button>(R.id.btnForward10).setOnClickListener {
-            haptic()
-            hidManager?.sendKeyboardKey(HidKeyCodes.KEY_L)
-        }
-
-        // 預設顯示滑鼠觸控板
-        selectCenterTab(showTouchpad = true)
-        setSensitivity(1, save = false)
-        updateOkModeCapsuleUi()
-    }
-
-    private fun loadUserSettings(mgr: BluetoothHidManager) {
-        setSensitivity(mgr.prefs.sensitivityLevel, save = false)
-        okModeSpace = mgr.prefs.okModeSpace
-        updateOkModeCapsuleUi()
-    }
-
-    private fun selectCenterTab(showTouchpad: Boolean) {
-        layoutTouchpadContainer.visibility = if (showTouchpad) View.VISIBLE else View.GONE
-        layoutDpadContainer.visibility = if (showTouchpad) View.GONE else View.VISIBLE
-
-        btnTabTouchpad.setBackgroundResource(
-            if (showTouchpad) R.drawable.bg_tab_active else R.drawable.bg_tab_inactive
-        )
-        btnTabDpad.setBackgroundResource(
-            if (!showTouchpad) R.drawable.bg_tab_active else R.drawable.bg_tab_inactive
-        )
-    }
-
-    private fun setSensitivity(level: Int, save: Boolean = true) {
-        sensitivityMultiplier = when (level) {
-            0 -> 1.0f
-            2 -> 2.8f
-            else -> 1.8f
-        }
-        if (save) {
-            hidManager?.prefs?.sensitivityLevel = level
-        }
-        btnSensLow.setBackgroundResource(if (level == 0) R.drawable.bg_chip_active else R.drawable.bg_chip_inactive)
-        btnSensMed.setBackgroundResource(if (level == 1) R.drawable.bg_chip_active else R.drawable.bg_chip_inactive)
-        btnSensHigh.setBackgroundResource(if (level == 2) R.drawable.bg_chip_active else R.drawable.bg_chip_inactive)
-    }
-
-    private fun updateOkModeCapsuleUi() {
-        btnOkModeCapsule.text = if (okModeSpace) "OK：空白鍵 (YT)" else "OK：Enter (通用)"
-    }
-
-    // ==================== 藍牙連線狀態更新（含 v1.6.0 自動重連狀態列） ====================
-
-    override fun onConnectionStateChanged(state: HidConnectionState) {
-        runOnUiThread {
-            when (state) {
-                is HidConnectionState.Connected -> {
-                    viewStatusDot.setBackgroundResource(R.drawable.dot_green)
-                    tvStatusText.text = "已連線：${state.deviceName}"
-                    btnDeviceAction.text = "中斷 / 切換"
+        // 獨立滑鼠左鍵按鈕（按壓同步，方便點擊）
+        findViewById<View>(R.id.btnMouseLeftClick).setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    vibrate(v)
+                    if (ensureConnected()) {
+                        hidService?.hidManager?.sendMouseLeftDown()
+                    }
+                    true
                 }
-                is HidConnectionState.AutoReconnecting -> {
-                    viewStatusDot.setBackgroundResource(R.drawable.dot_amber)
-                    val retrySuffix = if (state.attempt > 0) " (${state.attempt}/${state.maxRetries})" else ""
-                    tvStatusText.text = "自動重連中...$retrySuffix"
-                    btnDeviceAction.text = "切換裝置"
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    hidService?.hidManager?.sendMouseLeftUp()
+                    true
                 }
-                is HidConnectionState.Connecting -> {
-                    viewStatusDot.setBackgroundResource(R.drawable.dot_amber)
-                    tvStatusText.text = "連線中：${state.deviceName}..."
-                    btnDeviceAction.text = "切換裝置"
-                }
-                is HidConnectionState.Standby -> {
-                    viewStatusDot.setBackgroundResource(R.drawable.dot_amber)
-                    val savedName = hidManager?.prefs?.lastDeviceName
-                    tvStatusText.text = if (savedName != null) "待命中（上次：$savedName）" else "待命中（未連線）"
-                    btnDeviceAction.text = "連線裝置"
-                }
-                is HidConnectionState.Uninitialized -> {
-                    viewStatusDot.setBackgroundResource(R.drawable.dot_red)
-                    tvStatusText.text = "藍牙 HID 初始化中..."
-                    btnDeviceAction.text = "連線裝置"
-                }
+                else -> false
             }
-        }
-    }
-
-    override fun onServiceReady() {
-        // 當藍牙 HID 服務就緒時，若未連線則嘗試自動重連
-        hidManager?.triggerAutoReconnectIfNeeded()
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun showDeviceControlDialog() {
-        val mgr = hidManager
-        if (mgr == null) {
-            Toast.makeText(this, "藍牙服務尚未就緒", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val bondedDevices: List<BluetoothDevice> = mgr.getBondedDevices()
-        val items = mutableListOf<String>()
-        val actions = mutableListOf<() -> Unit>()
-
-        if (mgr.isConnected()) {
-            val currentName = mgr.getConnectedDevice()?.name ?: "目前裝置"
-            items.add("⏹ 中斷目前連線（$currentName）")
-            actions.add { mgr.disconnect() }
-        }
-
-        bondedDevices.forEach { device ->
-            val name = device.name ?: device.address
-            val isSaved = device.address.equals(mgr.prefs.lastDeviceAddress, ignoreCase = true)
-            val label = if (isSaved) "★ $name（已記憶自動重連）" else "📱 $name"
-            items.add(label)
-            actions.add { mgr.connect(device) }
-        }
-
-        if (items.isEmpty()) {
-            Toast.makeText(this, "找不到已配對的藍牙裝置，請先至系統藍牙配對 S10", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        AlertDialog.Builder(this, R.style.ThemeOverlay_Yokatta_Dialog)
-            .setTitle("選擇好咖機 / 連線管理")
-            .setItems(items.toTypedArray()) { _, which ->
-                actions[which].invoke()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    // ==================== 權限與服務啟動 ====================
-
-    private fun checkPermissionsAndStartService() {
-        val needed = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(Manifest.permission.BLUETOOTH_SCAN)
-            }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(Manifest.permission.BLUETOOTH_ADVERTISE)
-            }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-
-        if (needed.isNotEmpty()) {
-            permissionLauncher.launch(needed.toTypedArray())
-        } else {
-            startAndBindHidService()
         }
     }
 
@@ -508,24 +339,316 @@ class MainActivity : AppCompatActivity(), BluetoothHidManager.Listener {
         }
     }
 
+    private fun checkPermissionsAndStart() {
+        val required = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            required.add(Manifest.permission.BLUETOOTH_CONNECT)
+            required.add(Manifest.permission.BLUETOOTH_SCAN)
+            required.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            required.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val missing = required.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
+        } else {
+            startAndBindHidService()
+        }
+    }
+
     private fun startAndBindHidService() {
         val intent = Intent(this, HidForegroundService::class.java)
         ContextCompat.startForegroundService(this, intent)
-        bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        if (!isBound) {
+            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        }
     }
 
-    private fun haptic() {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                vm.defaultVibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
-            } else {
-                @Suppress("DEPRECATION")
-                val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-                v.vibrate(VibrationEffect.createOneShot(18, VibrationEffect.DEFAULT_AMPLITUDE))
+    private fun syncUiWithService() {
+        val manager = hidService?.hidManager ?: return
+        if (manager.isConnected()) {
+            onConnectionStateChanged(manager.getConnectedDevice(), BluetoothProfile.STATE_CONNECTED)
+        } else if (manager.isAutoReconnecting) {
+            onAutoReconnectStateChanged(
+                reconnecting = true,
+                attempt = manager.autoReconnectAttempt,
+                maxRetries = BluetoothHidManager.MAX_AUTO_RECONNECT_RETRIES,
+                deviceName = manager.getSavedDeviceName()
+            )
+        } else if (manager.isAppRegistered) {
+            onServiceReady(true)
+            manager.tryAutoReconnect()
+        } else {
+            tvStatus.text = "初始化藍牙服務..."
+            statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupRemoteButtons() {
+        // 1. 電源/休眠、喚醒、語音
+        bindConsumerTap(R.id.btnPower, HidDescriptor.CONSUMER_POWER)
+        findViewById<View>(R.id.btnWake).setOnClickListener {
+            vibrate(it)
+            if (!ensureConnected()) return@setOnClickListener
+            hidService?.hidManager?.tapKeyboardKey(0x00, HidDescriptor.MOD_LEFT_SHIFT)
+        }
+        bindConsumerTap(R.id.btnVoice, HidDescriptor.CONSUMER_VOICE_ASSIST)
+
+        // 2. 亮度、靜音、音量（支援長按連發）
+        bindConsumerHold(R.id.btnBrightUp, HidDescriptor.CONSUMER_BRIGHTNESS_UP)
+        bindConsumerHold(R.id.btnBrightDown, HidDescriptor.CONSUMER_BRIGHTNESS_DOWN)
+        bindConsumerTap(R.id.btnMute, HidDescriptor.CONSUMER_MUTE)
+        bindConsumerHold(R.id.btnVolUp, HidDescriptor.CONSUMER_VOLUME_UP)
+        bindConsumerHold(R.id.btnVolDown, HidDescriptor.CONSUMER_VOLUME_DOWN)
+
+        // 3. 方向鍵與 OK
+        bindKeyboardHold(R.id.btnUp, HidDescriptor.KEY_UP)
+        bindKeyboardHold(R.id.btnDown, HidDescriptor.KEY_DOWN)
+        bindKeyboardHold(R.id.btnLeft, HidDescriptor.KEY_LEFT)
+        bindKeyboardHold(R.id.btnRight, HidDescriptor.KEY_RIGHT)
+
+        findViewById<View>(R.id.btnOk).setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    vibrate(v)
+                    if (ensureConnected()) {
+                        val manager = hidService?.hidManager
+                        val sent = when (okMode) {
+                            OK_MODE_ENTER -> manager?.sendKeyboardDown(HidDescriptor.KEY_ENTER) == true
+                            OK_MODE_DPAD_CENTER -> manager?.sendConsumerDown(HidDescriptor.CONSUMER_DPAD_CENTER) == true
+                            OK_MODE_SPACE -> manager?.sendKeyboardDown(HidDescriptor.KEY_SPACE) == true
+                            OK_MODE_MOUSE_CLICK -> manager?.sendMouseLeftDown() == true
+                            else -> false
+                        }
+                        if (!sent) {
+                            Toast.makeText(this, "OK 指令傳送失敗，請確認藍牙連線", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    val manager = hidService?.hidManager
+                    when (okMode) {
+                        OK_MODE_ENTER, OK_MODE_SPACE -> manager?.sendKeyboardUp()
+                        OK_MODE_DPAD_CENTER -> manager?.sendConsumerUp()
+                        OK_MODE_MOUSE_CLICK -> manager?.sendMouseLeftUp()
+                    }
+                    true
+                }
+                else -> false
             }
-        } catch (_: Exception) {}
+        }
+
+        // 4. Android 系統導覽列
+        bindConsumerTap(R.id.btnBack, HidDescriptor.CONSUMER_BACK)
+        bindConsumerTap(R.id.btnHome, HidDescriptor.CONSUMER_HOME)
+        bindKeyboardTap(R.id.btnRecents, HidDescriptor.KEY_TAB, HidDescriptor.MOD_LEFT_GUI)
+
+        // 5. 媒體播放控制
+        bindConsumerTap(R.id.btnPrev, HidDescriptor.CONSUMER_PREV_TRACK)
+        bindConsumerTap(R.id.btnPlayPause, HidDescriptor.CONSUMER_PLAY_PAUSE)
+        bindConsumerTap(R.id.btnNext, HidDescriptor.CONSUMER_NEXT_TRACK)
+
+        // 6. 倒退 10 秒 / 快進 10 秒
+        bindConsumerTap(R.id.btnYtRewind, HidDescriptor.CONSUMER_REWIND)
+        bindConsumerTap(R.id.btnYtForward, HidDescriptor.CONSUMER_FAST_FORWARD)
     }
 
-    private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).toInt()
+    private fun bindConsumerTap(viewId: Int, usageId: Int) {
+        findViewById<View>(viewId).setOnClickListener {
+            vibrate(it)
+            if (!ensureConnected()) return@setOnClickListener
+            hidService?.hidManager?.tapConsumerKey(usageId)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun bindConsumerHold(viewId: Int, usageId: Int) {
+        findViewById<View>(viewId).setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    vibrate(v)
+                    if (ensureConnected()) {
+                        hidService?.hidManager?.sendConsumerDown(usageId)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    hidService?.hidManager?.sendConsumerUp()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun bindKeyboardTap(viewId: Int, keyCode: Byte, modifier: Byte = HidDescriptor.MOD_NONE) {
+        findViewById<View>(viewId).setOnClickListener {
+            vibrate(it)
+            if (!ensureConnected()) return@setOnClickListener
+            hidService?.hidManager?.tapKeyboardKey(keyCode, modifier)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun bindKeyboardHold(viewId: Int, keyCode: Byte, modifier: Byte = HidDescriptor.MOD_NONE) {
+        findViewById<View>(viewId).setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    vibrate(v)
+                    if (ensureConnected()) {
+                        hidService?.hidManager?.sendKeyboardDown(keyCode, modifier)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    hidService?.hidManager?.sendKeyboardUp()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun ensureConnected(): Boolean {
+        if (hidService?.hidManager?.isConnected() != true) {
+            Toast.makeText(this, "尚未連線到好咖機，請先點擊右上角「連線」", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        return true
+    }
+
+    private fun vibrate(view: View) {
+        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun showDevicePickerDialog() {
+        val manager = hidService?.hidManager ?: return
+        val devices = manager.getBondedDevices()
+        if (devices.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("尚未配對任何藍牙裝置")
+                .setMessage("請先讓好咖機搜尋並配對您的手機，或先在手機「系統藍牙設定」中與好咖機完成配對，再回來點擊連線。")
+                .setPositiveButton("開放手機被搜尋 (120秒)") { _, _ ->
+                    requestDiscoverable()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+
+        val savedAddr = manager.getSavedDeviceAddress()
+        val names = devices.map {
+            val star = if (it.address.equals(savedAddr, ignoreCase = true)) "★ " else ""
+            "$star${it.name ?: "未知裝置"}\n${it.address}"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("選擇要連線的好咖機")
+            .setItems(names) { _, which ->
+                val target = devices[which]
+                tvStatus.text = "連線中：${target.name ?: target.address}..."
+                manager.connect(target)
+            }
+            .setNeutralButton("開放手機被搜尋") { _, _ ->
+                requestDiscoverable()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showConnectedMenu() {
+        val manager = hidService?.hidManager ?: return
+        AlertDialog.Builder(this)
+            .setTitle("已連線：${manager.getConnectedDeviceName()}")
+            .setMessage("藍牙已在背景持續維持中，要中斷連線或切換其他裝置嗎？")
+            .setPositiveButton("中斷連線") { _, _ ->
+                manager.disconnect()
+            }
+            .setNeutralButton("切換裝置") { _, _ ->
+                manager.disconnect()
+                showDevicePickerDialog()
+            }
+            .setNegativeButton("繼續使用", null)
+            .show()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun requestDiscoverable() {
+        val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 120)
+        }
+        startActivity(intent)
+    }
+
+    override fun onServiceReady(registered: Boolean) {
+        val manager = hidService?.hidManager ?: return
+        if (registered && !manager.isConnected()) {
+            if (manager.isAutoReconnecting) {
+                onAutoReconnectStateChanged(
+                    reconnecting = true,
+                    attempt = manager.autoReconnectAttempt,
+                    maxRetries = BluetoothHidManager.MAX_AUTO_RECONNECT_RETRIES,
+                    deviceName = manager.getSavedDeviceName()
+                )
+            } else {
+                tvStatus.text = "待命中（請點右上角連線）"
+                statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
+                manager.tryAutoReconnect()
+            }
+        }
+    }
+
+    override fun onAutoReconnectStateChanged(
+        reconnecting: Boolean,
+        attempt: Int,
+        maxRetries: Int,
+        deviceName: String?
+    ) {
+        if (reconnecting) {
+            val suffix = if (attempt > 0) " ($attempt/$maxRetries)" else ""
+            tvStatus.text = "自動重連中...$suffix"
+            statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
+            btnConnect.text = "連線"
+        } else if (hidService?.hidManager?.isConnected() != true) {
+            tvStatus.text = "待命中（請點右上角連線）"
+            statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
+            btnConnect.text = "連線"
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
+        when (state) {
+            BluetoothProfile.STATE_CONNECTED -> {
+                val name = device?.name ?: device?.address ?: "好咖機"
+                tvStatus.text = "已連線：$name"
+                statusDot.setBackgroundResource(R.drawable.bg_dot_connected)
+                btnConnect.text = "已連線"
+            }
+            BluetoothProfile.STATE_CONNECTING -> {
+                tvStatus.text = "連線中..."
+                statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
+            }
+            else -> {
+                tvStatus.text = "未連線"
+                statusDot.setBackgroundResource(R.drawable.bg_dot_disconnected)
+                btnConnect.text = "連線"
+            }
+        }
+    }
+
+    override fun onError(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
 }

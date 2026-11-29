@@ -1,2 +1,1 @@
-# Keep HID classes
--keep class com.yokatta.remote.hid.** { *; }
+# ProGuard rules for YokattaRemote
