@@ -1,0 +1,13 @@
+<resources>
+    <color name="bg_dark">#0D1117</color>
+    <color name="surface_card">#161B22</color>
+    <color name="surface_btn">#21262D</color>
+    <color name="surface_btn_pressed">#30363D</color>
+    <color name="accent_blue">#2F81F7</color>
+    <color name="accent_red">#DA3633</color>
+    <color name="accent_green">#2EA043</color>
+    <color name="accent_amber">#D29922</color>
+    <color name="text_primary">#F0F6FC</color>
+    <color name="text_secondary">#8B949E</color>
+    <color name="border_subtle">#30363D</color>
+</resources>
