@@ -7,7 +7,7 @@
         <item name="colorOnPrimary">@color/text_primary</item>
     </style>
 
-    <style name="ThemeOverlay.Yokatta.Dialog" parent="ThemeOverlay.MaterialComponents.Dark.AlertDialog">
+    <style name="ThemeOverlay.Yokatta.Dialog" parent="Theme.AppCompat.Dialog.Alert">
         <item name="android:background">@color/surface_card</item>
     </style>
 
