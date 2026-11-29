@@ -116,7 +116,7 @@ class HidForegroundService : Service(), BluetoothHidManager.Listener {
     }
 
     override fun onServiceReady(registered: Boolean) {
-        if (registered && !hidManager.isConnected() && !hidManager.isAutoReconnecting) {
+        if (registered && !hidManager.isConnected()) {
             updateNotification("藍牙待命中（開啟 App 即可連線）")
         }
         uiListener?.onServiceReady(registered)
@@ -136,22 +136,6 @@ class HidForegroundService : Service(), BluetoothHidManager.Listener {
             }
         }
         uiListener?.onConnectionStateChanged(device, state)
-    }
-
-    override fun onAutoReconnectStateChanged(
-        reconnecting: Boolean,
-        attempt: Int,
-        maxRetries: Int,
-        deviceName: String?
-    ) {
-        if (reconnecting) {
-            val target = deviceName ?: "好咖機"
-            val suffix = if (attempt > 0) " ($attempt/$maxRetries)" else ""
-            updateNotification("自動重連中：$target$suffix")
-        } else if (!hidManager.isConnected()) {
-            updateNotification("藍牙待命中（開啟 App 即可連線）")
-        }
-        uiListener?.onAutoReconnectStateChanged(reconnecting, attempt, maxRetries, deviceName)
     }
 
     override fun onError(message: String) {

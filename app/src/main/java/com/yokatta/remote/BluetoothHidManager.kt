@@ -16,29 +16,14 @@ import java.util.concurrent.Executors
 class BluetoothHidManager(
     private val context: Context
 ) {
-    companion object {
-        private const val PREFS_NAME = "yokatta_remote_prefs"
-        private const val KEY_LAST_DEVICE_ADDRESS = "last_device_address"
-        private const val KEY_LAST_DEVICE_NAME = "last_device_name"
-        const val MAX_AUTO_RECONNECT_RETRIES = 2
-        const val AUTO_RECONNECT_DELAY_MS = 2000L
-    }
-
     interface Listener {
         fun onServiceReady(registered: Boolean)
         fun onConnectionStateChanged(device: BluetoothDevice?, state: Int)
-        fun onAutoReconnectStateChanged(
-            reconnecting: Boolean,
-            attempt: Int,
-            maxRetries: Int,
-            deviceName: String?
-        )
         fun onError(message: String)
     }
 
     var listener: Listener? = null
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val bluetoothManager =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
@@ -49,15 +34,6 @@ class BluetoothHidManager(
         private set
     var currentState: Int = BluetoothProfile.STATE_DISCONNECTED
         private set
-
-    // v1.6.0 自動重連狀態控管
-    var isAutoReconnecting: Boolean = false
-        private set
-    var autoReconnectAttempt: Int = 0
-        private set
-    private var autoReconnectTarget: BluetoothDevice? = null
-    private var userManuallyDisconnected: Boolean = false
-    private var retryRunnable: Runnable? = null
 
     private val executor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -72,7 +48,6 @@ class BluetoothHidManager(
 
         override fun onServiceDisconnected(profile: Int) {
             if (profile == BluetoothProfile.HID_DEVICE) {
-                cancelAutoReconnect(notify = false)
                 hidDevice = null
                 connectedHost = null
                 isAppRegistered = false
@@ -86,21 +61,7 @@ class BluetoothHidManager(
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
             isAppRegistered = registered
             mainHandler.post {
-                if (registered && pluggedDevice != null &&
-                    hidDevice?.getConnectionState(pluggedDevice) == BluetoothProfile.STATE_CONNECTED
-                ) {
-                    currentState = BluetoothProfile.STATE_CONNECTED
-                    connectedHost = pluggedDevice
-                    saveLastDevice(pluggedDevice)
-                    cancelAutoReconnect(notify = false)
-                    listener?.onServiceReady(true)
-                    listener?.onConnectionStateChanged(pluggedDevice, BluetoothProfile.STATE_CONNECTED)
-                } else {
-                    listener?.onServiceReady(registered)
-                    if (registered) {
-                        tryAutoReconnect()
-                    }
-                }
+                listener?.onServiceReady(registered)
             }
         }
 
@@ -108,42 +69,14 @@ class BluetoothHidManager(
             currentState = state
             connectedHost = if (state == BluetoothProfile.STATE_CONNECTED) device else null
             mainHandler.post {
-                when (state) {
-                    BluetoothProfile.STATE_CONNECTED -> {
-                        device?.let { saveLastDevice(it) }
-                        userManuallyDisconnected = false
-                        cancelAutoReconnect(notify = false)
-                        listener?.onConnectionStateChanged(device, state)
-                    }
-                    BluetoothProfile.STATE_CONNECTING -> {
-                        if (!isAutoReconnecting) {
-                            listener?.onConnectionStateChanged(device, state)
-                        }
-                    }
-                    else -> {
-                        if (isAutoReconnecting) {
-                            val target = autoReconnectTarget ?: device
-                            if (target != null) {
-                                scheduleNextAutoReconnectRetry(target)
-                            } else {
-                                cancelAutoReconnect(notify = true)
-                                listener?.onConnectionStateChanged(device, state)
-                            }
-                        } else {
-                            listener?.onConnectionStateChanged(device, state)
-                        }
-                    }
-                }
+                listener?.onConnectionStateChanged(device, state)
             }
         }
     }
 
     fun start() {
         if (hidDevice != null && isAppRegistered) {
-            mainHandler.post {
-                listener?.onServiceReady(true)
-                tryAutoReconnect()
-            }
+            mainHandler.post { listener?.onServiceReady(true) }
             return
         }
         val adapter = bluetoothAdapter
@@ -155,7 +88,6 @@ class BluetoothHidManager(
     }
 
     fun stop() {
-        cancelAutoReconnect(notify = false)
         try {
             if (isAppRegistered) {
                 hidDevice?.unregisterApp()
@@ -183,117 +115,6 @@ class BluetoothHidManager(
         hidDevice?.registerApp(sdp, null, null, executor, hidCallback)
     }
 
-    // === v1.6.0 記憶裝置與自動重連 ===
-
-    fun getSavedDeviceAddress(): String? = prefs.getString(KEY_LAST_DEVICE_ADDRESS, null)
-
-    fun getSavedDeviceName(): String? = prefs.getString(KEY_LAST_DEVICE_NAME, null)
-
-    private fun saveLastDevice(device: BluetoothDevice) {
-        prefs.edit()
-            .putString(KEY_LAST_DEVICE_ADDRESS, device.address)
-            .putString(KEY_LAST_DEVICE_NAME, device.name ?: device.address)
-            .apply()
-    }
-
-    fun tryAutoReconnect(force: Boolean = false) {
-        val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
-        if (!isAppRegistered || hidDevice == null) return
-        if (isConnected()) return
-        if (isAutoReconnecting) return
-        if (userManuallyDisconnected && !force) return
-
-        val savedAddress = getSavedDeviceAddress() ?: return
-        val targetDevice = try {
-            getBondedDevices().firstOrNull { it.address.equals(savedAddress, ignoreCase = true) }
-                ?: adapter.getRemoteDevice(savedAddress)
-        } catch (_: Exception) {
-            return
-        }
-
-        // 若底層其實已連線，直接同步狀態
-        if (hidDevice?.getConnectionState(targetDevice) == BluetoothProfile.STATE_CONNECTED) {
-            connectedHost = targetDevice
-            currentState = BluetoothProfile.STATE_CONNECTED
-            saveLastDevice(targetDevice)
-            listener?.onConnectionStateChanged(targetDevice, BluetoothProfile.STATE_CONNECTED)
-            return
-        }
-
-        cancelAutoReconnect(notify = false)
-        isAutoReconnecting = true
-        autoReconnectAttempt = 0
-        autoReconnectTarget = targetDevice
-        executeAutoReconnectAttempt(targetDevice)
-    }
-
-    private fun executeAutoReconnectAttempt(target: BluetoothDevice) {
-        if (!isAutoReconnecting || isConnected()) return
-        val hid = hidDevice
-        if (hid == null || !isAppRegistered) {
-            cancelAutoReconnect(notify = true)
-            return
-        }
-
-        val targetName = target.name ?: getSavedDeviceName() ?: target.address
-        listener?.onAutoReconnectStateChanged(
-            reconnecting = true,
-            attempt = autoReconnectAttempt,
-            maxRetries = MAX_AUTO_RECONNECT_RETRIES,
-            deviceName = targetName
-        )
-
-        val initiated = try {
-            hid.connect(target)
-        } catch (_: Exception) {
-            false
-        }
-
-        if (!initiated) {
-            scheduleNextAutoReconnectRetry(target)
-        }
-    }
-
-    private fun scheduleNextAutoReconnectRetry(target: BluetoothDevice) {
-        retryRunnable?.let { mainHandler.removeCallbacks(it) }
-        if (autoReconnectAttempt < MAX_AUTO_RECONNECT_RETRIES) {
-            autoReconnectAttempt++
-            val targetName = target.name ?: getSavedDeviceName() ?: target.address
-            listener?.onAutoReconnectStateChanged(
-                reconnecting = true,
-                attempt = autoReconnectAttempt,
-                maxRetries = MAX_AUTO_RECONNECT_RETRIES,
-                deviceName = targetName
-            )
-            val runnable = Runnable {
-                executeAutoReconnectAttempt(target)
-            }
-            retryRunnable = runnable
-            mainHandler.postDelayed(runnable, AUTO_RECONNECT_DELAY_MS)
-        } else {
-            cancelAutoReconnect(notify = true)
-            listener?.onConnectionStateChanged(null, BluetoothProfile.STATE_DISCONNECTED)
-        }
-    }
-
-    fun cancelAutoReconnect(notify: Boolean = false) {
-        val wasReconnecting = isAutoReconnecting
-        isAutoReconnecting = false
-        autoReconnectAttempt = 0
-        autoReconnectTarget = null
-        retryRunnable?.let { mainHandler.removeCallbacks(it) }
-        retryRunnable = null
-        if (notify && wasReconnecting) {
-            listener?.onAutoReconnectStateChanged(
-                reconnecting = false,
-                attempt = 0,
-                maxRetries = MAX_AUTO_RECONNECT_RETRIES,
-                deviceName = null
-            )
-        }
-    }
-
     fun getBondedDevices(): List<BluetoothDevice> {
         return bluetoothAdapter?.bondedDevices?.toList() ?: emptyList()
     }
@@ -304,14 +125,10 @@ class BluetoothHidManager(
             mainHandler.post { listener?.onError("藍牙 HID 服務尚未就緒，請稍候再試") }
             return
         }
-        cancelAutoReconnect(notify = false)
-        userManuallyDisconnected = false
         hid.connect(device)
     }
 
     fun disconnect() {
-        cancelAutoReconnect(notify = false)
-        userManuallyDisconnected = true
         val host = connectedHost ?: return
         hidDevice?.disconnect(host)
     }

@@ -186,16 +186,12 @@ class MainActivity : AppCompatActivity(), BluetoothHidManager.Listener {
 
     override fun onStart() {
         super.onStart()
-        if (hasBluetoothPermission()) {
-            if (!isBound) {
-                bindService(
-                    Intent(this, HidForegroundService::class.java),
-                    serviceConnection,
-                    Context.BIND_AUTO_CREATE
-                )
-            } else {
-                hidService?.hidManager?.tryAutoReconnect()
-            }
+        if (!isBound && hasBluetoothPermission()) {
+            bindService(
+                Intent(this, HidForegroundService::class.java),
+                serviceConnection,
+                Context.BIND_AUTO_CREATE
+            )
         }
     }
 
@@ -371,16 +367,8 @@ class MainActivity : AppCompatActivity(), BluetoothHidManager.Listener {
         val manager = hidService?.hidManager ?: return
         if (manager.isConnected()) {
             onConnectionStateChanged(manager.getConnectedDevice(), BluetoothProfile.STATE_CONNECTED)
-        } else if (manager.isAutoReconnecting) {
-            onAutoReconnectStateChanged(
-                reconnecting = true,
-                attempt = manager.autoReconnectAttempt,
-                maxRetries = BluetoothHidManager.MAX_AUTO_RECONNECT_RETRIES,
-                deviceName = manager.getSavedDeviceName()
-            )
         } else if (manager.isAppRegistered) {
             onServiceReady(true)
-            manager.tryAutoReconnect()
         } else {
             tvStatus.text = "初始化藍牙服務..."
             statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
@@ -548,11 +536,7 @@ class MainActivity : AppCompatActivity(), BluetoothHidManager.Listener {
             return
         }
 
-        val savedAddr = manager.getSavedDeviceAddress()
-        val names = devices.map {
-            val star = if (it.address.equals(savedAddr, ignoreCase = true)) "★ " else ""
-            "$star${it.name ?: "未知裝置"}\n${it.address}"
-        }.toTypedArray()
+        val names = devices.map { "${it.name ?: "未知裝置"}\n${it.address}" }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("選擇要連線的好咖機")
             .setItems(names) { _, which ->
@@ -592,38 +576,9 @@ class MainActivity : AppCompatActivity(), BluetoothHidManager.Listener {
     }
 
     override fun onServiceReady(registered: Boolean) {
-        val manager = hidService?.hidManager ?: return
-        if (registered && !manager.isConnected()) {
-            if (manager.isAutoReconnecting) {
-                onAutoReconnectStateChanged(
-                    reconnecting = true,
-                    attempt = manager.autoReconnectAttempt,
-                    maxRetries = BluetoothHidManager.MAX_AUTO_RECONNECT_RETRIES,
-                    deviceName = manager.getSavedDeviceName()
-                )
-            } else {
-                tvStatus.text = "待命中（請點右上角連線）"
-                statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
-                manager.tryAutoReconnect()
-            }
-        }
-    }
-
-    override fun onAutoReconnectStateChanged(
-        reconnecting: Boolean,
-        attempt: Int,
-        maxRetries: Int,
-        deviceName: String?
-    ) {
-        if (reconnecting) {
-            val suffix = if (attempt > 0) " ($attempt/$maxRetries)" else ""
-            tvStatus.text = "自動重連中...$suffix"
-            statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
-            btnConnect.text = "連線"
-        } else if (hidService?.hidManager?.isConnected() != true) {
+        if (registered && hidService?.hidManager?.isConnected() != true) {
             tvStatus.text = "待命中（請點右上角連線）"
             statusDot.setBackgroundResource(R.drawable.bg_dot_idle)
-            btnConnect.text = "連線"
         }
     }
 
